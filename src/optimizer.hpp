@@ -38,10 +38,32 @@ static string sub(const string&line,const std::unordered_map<string,string>&repl
  for(;i!=end;++i){ans+=line.substr(pos,static_cast<size_t>(i->position())-pos);auto it=repls.find(i->str());ans+=it==repls.end()?i->str():it->second;pos=i->position()+i->length();}
  ans+=line.substr(pos);return ans;
 }
+// Forward a store to a later load of the same slot inside one basic block.
+// Every pointer in this IR is a fresh alloca that never escapes, so distinct
+// slots cannot alias and a store is the only writer of its slot.
+static void forwardLoads(std::vector<string>&lines,std::unordered_map<string,string>&repl){
+ std::unordered_map<string,string> slot;
+ std::vector<bool> drop(lines.size(),false);
+ std::smatch m;
+ for(size_t j=0;j<lines.size();++j){
+  string t=trim(lines[j]);
+  if(!t.empty()&&t.back()==':'){slot.clear();continue;}
+  if(t.find("call ")==0||t.find("= call ")!=string::npos){slot.clear();continue;}
+  if(std::regex_match(t,m,std::regex(R"(store i32 ([^,]+), ptr (%[\w.]+)(, align \d+)?)"))){slot[m[2]]=trim(m[1]);continue;}
+  if(std::regex_match(t,m,std::regex(R"((%[\w.]+) = load i32, ptr (%[\w.]+)(, align \d+)?)"))){
+   auto it=slot.find(m[2]);
+   if(it!=slot.end()){if(!repl.count(m[1]))repl[m[1]]=it->second;drop[j]=true;}
+  }
+ }
+ std::vector<string> kept;kept.reserve(lines.size());
+ for(size_t j=0;j<lines.size();++j)if(!drop[j])kept.push_back(lines[j]);
+ lines.swap(kept);
+}
 static string optimizeSegment(const string& ir){
  std::istringstream in(ir);std::vector<string> lines;string s;
  while(std::getline(in,s))lines.push_back(s);
  std::unordered_map<string,string> replaced;
+ forwardLoads(lines,replaced);
  // Every iteration uses the current SSA constants; no memory value is rewritten.
  for(int round=0;round<7;++round){
   bool changed=false;
