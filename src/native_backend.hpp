@@ -1,6 +1,6 @@
 #pragma once
 // Standalone LLVM-IR-subset to RISC-V RV64GC emitter. No Clang/LLVM dependencies.
-// Stack-slot lowering: each SSA value and ToyC alloca gets a frame slot; t0..t4 are scratch.
+// Mixed register/stack lowering with guarded direct-call fast path; no LLVM runtime.
 #include <regex>
 #include <sstream>
 #include <unordered_map>
@@ -61,7 +61,7 @@ struct Generator{
  unordered_map<string,int64_t> known;
  unordered_map<string,string> promoted;
  unordered_set<string> promotedSSA;
- unordered_map<string,string> localReg;   // block-local caller-saved values
+ unordered_map<string,string> localReg;
  string lastSSA;
  vector<string> calleeRegs;
  int savedRegsBase=0;
@@ -88,22 +88,14 @@ struct Generator{
   else {address(off);emit(op+r+", 0(t5)");}
  }
  int slot(const string&s)const {auto i=slots.find(s);if(i==slots.end())throw std::runtime_error("undefined SSA value: "+s+" in "+fname);return i->second;}
- // A promoted value's canonical home is its callee-saved register; everything
- // else lives in a frame slot. Emission works on registers so a promoted value
- // is used in place instead of being copied into t0/t1 first.
- string homeOf(const string&v)const{auto i=promoted.find(v);return i==promoted.end()?string():i->second;}
- // Where a definition should be computed: a promoted register, a block-local
- // register, or t2 as the scratch destination.
- string dstOf(const string&v)const{
-  auto h=promoted.find(v);if(h!=promoted.end())return h->second;
-  auto l=localReg.find(v);if(l!=localReg.end())return l->second;
+ string dstOf(const string&v) const {
+  auto i=promoted.find(v);if(i!=promoted.end())return i->second;
+  auto j=localReg.find(v);if(j!=localReg.end())return j->second;
   return "t2";
  }
  string getReg(const string&raw,const string&scratch){
   string v=trim(raw);if(v.empty())throw std::runtime_error("missing operand");
   if(num(v)){emit("li "+scratch+", "+std::to_string(i32(std::stoll(v))));return scratch;}
-  // Constants folded here never materialize a definition, so they must win
-  // over a register that may have been reserved for their SSA name.
   if(opt&&known.count(v)){emit("li "+scratch+", "+std::to_string(i32(known.at(v))));return scratch;}
   auto h=promoted.find(v);if(h!=promoted.end())return h->second;
   auto l=localReg.find(v);if(l!=localReg.end())return l->second;
@@ -112,20 +104,15 @@ struct Generator{
  }
  void put(const string&v,const string&r){
   if(v.empty()||r.empty())return;
-  auto h=promoted.find(v);
-  if(h!=promoted.end()){if(r!=h->second)emit("mv "+h->second+", "+r);return;}
-  auto l=localReg.find(v);
-  if(l!=localReg.end()){if(r!=l->second)emit("mv "+l->second+", "+r);return;}
+  auto h=promoted.find(v);if(h!=promoted.end()){if(r!=h->second)emit("mv "+h->second+", "+r);return;}
+  auto l=localReg.find(v);if(l!=localReg.end()){if(r!=l->second)emit("mv "+l->second+", "+r);return;}
   storeRaw(r,slot(v));
-  // The t4 shortcut pays for itself only when the optimizer keeps values in
-  // registers; in the plain pipeline it would add a copy per definition.
   if(opt){if(r!="t4")emit("mv t4, "+r);lastSSA=v;}
   else lastSSA.clear();
  }
- bool nextIs(const string&from,const string&dest)const{
+ bool nextIs(const string&from,const string&dest) const {
   auto it=orderIndex.find(from);if(it==orderIndex.end())return false;
-  int k=it->second+1;
-  return k<(int)order.size()&&order[k]==dest;
+  int k=it->second+1;return k<(int)order.size()&&order[k]==dest;
  }
  string operand(const string&s){auto p=s.find_last_of(' ');return trim(p==string::npos?s:s.substr(p+1));}
  void branches(const string&from,const string&dest){
@@ -133,9 +120,8 @@ struct Generator{
   // Stage source values before writing any phi results: parallel-copy semantics.
   vector<std::pair<string,string>> pairs;
   for(auto &i:x->second){auto in=match1(i.second,"\\[\\s*([^,]+),\\s*%"+from+"\\s*\\]");if(in.empty())throw std::runtime_error("missing phi incoming on "+from+" -> "+dest);pairs.push_back({i.first,trim(in)});}
-  // Parallel copy on a CFG edge. Copies are emitted directly when no
-  // destination aliases another copy's source; a cycle falls back to staging
-  // every source through memory.
+  // Parallel-copy resolution for phi edges. Direct moves are used only when
+  // no destination could overwrite a still-needed source; cycles are staged.
   struct Copy{bool dstReg;string dstRegName;int dstSlot;int srcKind;string imm;string srcReg;int srcSlot;};
   vector<Copy> cs;
   for(auto &pr:pairs){
@@ -158,13 +144,13 @@ struct Generator{
    }
    cs.push_back(c);
   }
-  bool cycle=false;
-  for(auto &a:cs)for(auto &b:cs){
-   if(&a==&b)continue;
-   if(a.dstReg&&b.srcKind==1&&a.dstRegName==b.srcReg)cycle=true;
-   if(!a.dstReg&&b.srcKind==2&&a.dstSlot==b.srcSlot)cycle=true;
+  bool alias=false;
+  for(size_t i=0;i<cs.size();++i)for(size_t j=0;j<cs.size();++j){
+   if(i==j)continue;
+   if(cs[i].dstReg&&cs[j].srcKind==1&&cs[i].dstRegName==cs[j].srcReg)alias=true;
+   if(!cs[i].dstReg&&cs[j].srcKind==2&&cs[i].dstSlot==cs[j].srcSlot)alias=true;
   }
-  if(!cycle){
+  if(!alias){
    for(auto &c:cs){
     if(c.srcKind==0){
      if(c.dstReg)emit("li "+c.dstRegName+", "+c.imm);
@@ -179,15 +165,13 @@ struct Generator{
    }
    return;
   }
-  // Cycle: phi result temporaries are allocated separately and must not
-  // overwrite any input while sources are being staged.
+  // Simultaneous update: snapshot all sources, then write all destinations.
   for(size_t k=0;k<pairs.size();++k){string r=getReg(pairs[k].second,"t0");storeRaw(r,used+static_cast<int>(k)*8);}
   for(size_t k=0;k<pairs.size();++k){loadRaw("t0",used+static_cast<int>(k)*8);put(pairs[k].first,"t0");}
  }
- void go(const string&from,const string&dest){
+ void go(const string&from,const string&dest,bool allowFallthrough=true){
   branches(from,dest);
-  // A jump to the block emitted right after this one is redundant.
-  if(!nextIs(from,dest))emit("j "+bb(dest));
+  if(!allowFallthrough||!nextIs(from,dest))emit("j "+bb(dest));
  }
  void directBranch(const string&b,int index,const string&pred,
                    const string&a,const string&c,const string&t,const string&f){
@@ -203,8 +187,8 @@ struct Generator{
   bool trueHasPhi=phi.count(t)&&!phi.at(t).empty();
   string trampoline=bb(b)+"_cmp_edge_"+std::to_string(index);
   emit(mn+" "+left+", "+right+", "+(trueHasPhi?trampoline:bb(t)));
-  go(b,f);
-  if(trueHasPhi){label(trampoline);go(b,t);}
+  go(b,f,!trueHasPhi);
+  if(trueHasPhi){label(trampoline);go(b,t,false);}
  }
  void inst(const Inst&i,const string&b,int index){
   const string& s=i.raw;const string& op=i.opcode;
@@ -245,12 +229,11 @@ struct Generator{
     }
    }
    string dst=dstOf(i.lhs);
-   // addiw keeps the i32 sign-extension contract while folding the immediate.
-   if(opt && num(c) && (op=="add"||op=="sub")){
-    int64_t k=std::stoll(c);
-    if(k>=-2048&&k<=2047){
-     string r=getReg(a,"t0");
-     emit("addiw "+dst+", "+r+", "+std::to_string(op=="add"?k:-k));
+   if(opt && num(c) && (op=="add" || op=="sub")){
+    int64_t k=std::stoll(c);int64_t imm=op=="add"?k:-k;
+    if(imm>=-2048 && imm<=2047){
+     string src=getReg(a,"t0");
+     emit("addiw "+dst+", "+src+", "+std::to_string(imm));
      put(i.lhs,dst);return;
     }
    }
@@ -262,7 +245,7 @@ struct Generator{
      if(op=="mul")emit("slliw "+dst+", "+r+", "+std::to_string(k));
      else if(k==0)emit("li "+dst+", 0");
      else {
-      // LLVM srem rounds the quotient toward zero, including negative dividends.
+      // LLVM srem uses a quotient rounded toward zero, including negative dividends.
       // r = x - ((x + ((x < 0) ? (2^k-1) : 0)) & ~(2^k-1)).
       emit("sraiw t3, "+r+", 31");
       emit("srli t3, t3, "+std::to_string(64-k));
@@ -281,8 +264,7 @@ struct Generator{
   if(op=="icmp"){
    std::smatch m;if(!std::regex_search(rhs,m,std::regex(R"(^icmp\s+(\w+)\s+i32\s+([^,]+),\s*(\S+))")))throw std::runtime_error("invalid icmp "+s);
    string pred=m[1],a=m[2],c=m[3];
-   string ra=getReg(a,"t0"),rc=getReg(c,"t1");
-   string dst=dstOf(i.lhs);
+   string ra=getReg(a,"t0"),rc=getReg(c,"t1"),dst=dstOf(i.lhs);
    if(pred=="eq"){emit("xor "+dst+", "+ra+", "+rc);emit("seqz "+dst+", "+dst);}
    else if(pred=="ne"){emit("xor "+dst+", "+ra+", "+rc);emit("snez "+dst+", "+dst);}
    else if(pred=="slt")emit("slt "+dst+", "+ra+", "+rc);
@@ -294,18 +276,39 @@ struct Generator{
   }
   if(op=="zext"){
    string v=match1(rhs,R"(^zext i1\s+(\S+)\s+to i32)");if(v.empty())throw std::runtime_error("invalid zext");
-   string src=getReg(v,"t0");
-   string dst=dstOf(i.lhs);
+   string src=getReg(v,"t0"),dst=dstOf(i.lhs);
    emit("andi "+dst+", "+src+", 1");put(i.lhs,dst);return;
   }
   if(op=="call"){
    std::smatch m;if(!std::regex_search(rhs,m,std::regex(R"(^call\s+(i32|void)\s+@([\w.]+)\((.*)\)$)")))throw std::runtime_error("call: "+s);
    string ret=m[1],fn=m[2];auto args=splitArgs(m[3]);
-   // Staging arguments to stack before filling a-registers avoids overwriting argument sources.
-   for(size_t n=0;n<args.size();++n){string r=getReg(operand(args[n]),"t0");storeRaw(r,outgoing+static_cast<int>(n)*8,true);}
-   for(size_t n=0;n<args.size();++n){
-    if(n<8)loadRaw("a"+std::to_string(n),outgoing+static_cast<int>(n)*8,true);
-    else {loadRaw("t0",outgoing+static_cast<int>(n)*8,true);storeRaw("t0",static_cast<int>(n-8)*8,true);}
+   // Fast path: argument registers are not used as sources. This avoids
+   // two stack operations per argument for common leaf/helper calls.
+   bool directArgs=opt && args.size()<=8;
+   if(directArgs)for(const auto &arg:args){
+    const string v=operand(arg);auto it=localReg.find(v);
+    if(it!=localReg.end()&&it->second.size()>=2&&it->second[0]=='a'){
+     directArgs=false;break;
+    }
+   }
+   if(directArgs){
+    for(size_t n=0;n<args.size();++n){
+     string dst="a"+std::to_string(n),v=operand(args[n]);
+     if(num(v)){emit("li "+dst+", "+std::to_string(i32(std::stoll(v))));continue;}
+     if(known.count(v)){emit("li "+dst+", "+std::to_string(i32(known.at(v))));continue;}
+     auto h=promoted.find(v);
+     if(h!=promoted.end()){if(dst!=h->second)emit("mv "+dst+", "+h->second);continue;}
+     auto l=localReg.find(v);
+     if(l!=localReg.end()){if(dst!=l->second)emit("mv "+dst+", "+l->second);continue;}
+     if(v==lastSSA){emit("mv "+dst+", t4");continue;}
+     loadRaw(dst,slot(v));
+    }
+   }else{
+    for(size_t n=0;n<args.size();++n){string r=getReg(operand(args[n]),"t0");storeRaw(r,outgoing+static_cast<int>(n)*8,true);}
+    for(size_t n=0;n<args.size();++n){
+     if(n<8)loadRaw("a"+std::to_string(n),outgoing+static_cast<int>(n)*8,true);
+     else {loadRaw("t0",outgoing+static_cast<int>(n)*8,true);storeRaw("t0",static_cast<int>(n-8)*8,true);}
+    }
    }
    emit("call "+fn);lastSSA.clear();
    if(ret=="i32")put(i.lhs,"a0");
@@ -320,8 +323,8 @@ struct Generator{
    bool trueHasPhi=phi.count(t)&&!phi.at(t).empty();
    string tramp=bb(b)+"_edge_"+std::to_string(index);
    emit("bnez "+p+", "+(trueHasPhi?tramp:bb(t)));
-   go(b,f);
-   if(trueHasPhi){label(tramp);go(b,t);}
+   go(b,f,!trueHasPhi);
+   if(trueHasPhi){label(tramp);go(b,t,false);}
    return;
   }
   if(op=="ret"){
@@ -338,9 +341,8 @@ struct Generator{
   fname=f.name;slots.clear();known.clear();phi.clear();promoted.clear();promotedSSA.clear();localReg.clear();calleeRegs.clear();lastSSA.clear();used=0;outgoing=0;
   order.clear();orderIndex.clear();
   for(auto &b:f.blocks){orderIndex[b.name]=static_cast<int>(order.size());order.push_back(b.name);}
-  // Layout rotation: place a loop body immediately before its header so the
-  // back edge falls through. The header's conditional branch is then the only
-  // branch executed per iteration.
+  // Rotate canonical body->header loops. The body immediately precedes its
+  // header, allowing a fall-through loop back edge. Retain the entry block first.
   {
    unordered_map<string,std::pair<string,string>> cond;
    unordered_map<string,string> uncond;
@@ -356,14 +358,13 @@ struct Generator{
    for(int pass=0;pass<2;++pass){
     bool changed=false;
     for(size_t i=0;i<order.size();++i){
-     const string H=order[i];
-     auto c=cond.find(H);if(c==cond.end())continue;
-     const string T=c->second.first;
-     auto u=uncond.find(T);if(u==uncond.end()||u->second!=H)continue;
+     const string H=order[i];auto c=cond.find(H);if(c==cond.end())continue;
+     const string T=c->second.first;auto u=uncond.find(T);
+     if(u==uncond.end()||u->second!=H)continue;
      auto pos=std::find(order.begin(),order.end(),T);
      if(pos==order.end())continue;
      size_t k=static_cast<size_t>(pos-order.begin());
-     if(k==i+1){order.erase(pos);order.insert(order.begin()+static_cast<long>(i),T);changed=true;}
+     if(k==i+1 && i>0){order.erase(pos);order.insert(order.begin()+static_cast<long>(i),T);changed=true;}
     }
     if(!changed)break;
    }
@@ -416,16 +417,14 @@ struct Generator{
    vector<std::pair<string,int>> ranked(freq.begin(),freq.end());
    std::sort(ranked.begin(),ranked.end(),[](auto&a,auto&b){if(a.second!=b.second)return a.second>b.second;return a.first<b.first;});
    const char* names[]={"s1","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11"};
-   // An alloca's slot already names its memory cell; the pointer itself is
-   // never materialized, so it must not be mistaken for a value register.
    size_t assigned=0;
    for(size_t i=0;i<ranked.size()&&assigned<11;++i){
     if(allocas.count(ranked[i].first))continue;
     promoted[ranked[i].first]=names[assigned];calleeRegs.push_back(names[assigned]);++assigned;
     if(ssaDefs.count(ranked[i].first))promotedSSA.insert(ranked[i].first);
    }
-   // A value whose whole lifetime stays inside one call-free block can use a
-   // caller-saved register: no call clobbers it and no other block observes it.
+   // Local SSA values may use caller-saved registers only if their entire
+   // live range is inside a call-free block. Conservative unique homes.
    unordered_map<string,string> defBlock;
    for(auto&b:f.blocks)for(auto&i:b.ins)
     if(!i.lhs.empty()&&i.opcode!="alloca"&&i.opcode!="phi")defBlock[i.lhs]=b.name;
@@ -437,11 +436,10 @@ struct Generator{
      ++uses[v];if(d->second!=b.name)escapes.insert(v);
     }
    }
-   unordered_map<string,bool> callFree;
-   for(auto&b:f.blocks){bool free=true;for(auto&i:b.ins)if(i.opcode=="call")free=false;callFree[b.name]=free;}
    const char* pool[]={"a2","a3","a4","a5","a6","a7","t6"};
    for(auto&b:f.blocks){
-    if(!callFree[b.name])continue;
+    bool callFree=true;for(auto&i:b.ins)if(i.opcode=="call")callFree=false;
+    if(!callFree)continue;
     vector<std::pair<string,int>> cand;
     for(auto&i:b.ins){
      const string&v=i.lhs;
@@ -473,9 +471,9 @@ struct Generator{
    else {loadRaw("t0",frame+static_cast<int>(i-8)*8,true);put(f.params[i],"t0");}
   }
   unordered_map<string,const Block*> byName;
-  for(auto &b:f.blocks)byName[b.name]=&b;
-  for(const string &bn:order){
-   const Block &b=*byName.at(bn);
+  for(const auto &b:f.blocks)byName[b.name]=&b;
+  for(const string&bn:order){
+   const Block&b=*byName.at(bn);
    lastSSA.clear();label(bb(b.name));
    // Fuse the common ToyC condition chain directly into an RV64 branch:
    // icmp i32 -> zext i1 to i32 -> icmp ne 0 -> br i1.
