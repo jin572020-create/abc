@@ -3,6 +3,7 @@
 // Side-effecting instructions (store/call/branch/ret) never removed.
 #include "ssa_promote.hpp"
 #include "global_cse.hpp"
+#include "ir_licm.hpp"
 #include <sstream>
 #include <regex>
 #include <unordered_map>
@@ -38,12 +39,10 @@ static string sub(const string&line,const std::unordered_map<string,string>&repl
  for(;i!=end;++i){ans+=line.substr(pos,static_cast<size_t>(i->position())-pos);auto it=repls.find(i->str());ans+=it==repls.end()?i->str():it->second;pos=i->position()+i->length();}
  ans+=line.substr(pos);return ans;
 }
-// Forward a store to a later load of the same slot inside one basic block.
-// Every pointer in this IR is a fresh alloca that never escapes, so distinct
-// slots cannot alias and a store is the only writer of its slot.
+// Forward stores to local loads inside one basic block. ToyC alloca addresses do not escape.
 static void forwardLoads(std::vector<string>&lines,std::unordered_map<string,string>&repl){
- std::unordered_map<string,string> slot;
- std::vector<bool> drop(lines.size(),false);
+ std::unordered_map<string,string>slot;
+ std::vector<bool>drop(lines.size(),false);
  std::smatch m;
  for(size_t j=0;j<lines.size();++j){
   string t=trim(lines[j]);
@@ -51,19 +50,19 @@ static void forwardLoads(std::vector<string>&lines,std::unordered_map<string,str
   if(t.find("call ")==0||t.find("= call ")!=string::npos){slot.clear();continue;}
   if(std::regex_match(t,m,std::regex(R"(store i32 ([^,]+), ptr (%[\w.]+)(, align \d+)?)"))){slot[m[2]]=trim(m[1]);continue;}
   if(std::regex_match(t,m,std::regex(R"((%[\w.]+) = load i32, ptr (%[\w.]+)(, align \d+)?)"))){
-   auto it=slot.find(m[2]);
-   if(it!=slot.end()){if(!repl.count(m[1]))repl[m[1]]=it->second;drop[j]=true;}
+   auto it=slot.find(m[2]);if(it!=slot.end()){repl[m[1]]=it->second;drop[j]=true;}
   }
  }
- std::vector<string> kept;kept.reserve(lines.size());
+ std::vector<string>kept;
  for(size_t j=0;j<lines.size();++j)if(!drop[j])kept.push_back(lines[j]);
  lines.swap(kept);
 }
 static string optimizeSegment(const string& ir){
  std::istringstream in(ir);std::vector<string> lines;string s;
  while(std::getline(in,s))lines.push_back(s);
- std::unordered_map<string,string> replaced;
- forwardLoads(lines,replaced);
+ toyc_ir_licm::apply(lines);
+  std::unordered_map<string,string> replaced;
+  forwardLoads(lines,replaced);
  // Every iteration uses the current SSA constants; no memory value is rewritten.
  for(int round=0;round<7;++round){
   bool changed=false;
@@ -100,9 +99,10 @@ static string optimizeSegment(const string& ir){
   size_t eq=t.find(" = ");if(eq==string::npos)continue;
   string left=t.substr(0,eq),right=t.substr(eq+3);
   if(!std::regex_search(right,std::regex(R"(^(add|sub|mul|sdiv|srem|icmp|zext) )")))continue;
-  auto it=available.find(right);
+  string key=toyc_global_cse::canonical(right);
+   auto it=available.find(key);
   if(it!=available.end())replaced[left]=it->second;
-  else available[right]=left;
+  else available[key]=left;
  }
  for(auto &line:lines){auto eq=line.find(" = ");if(eq==string::npos)line=sub(line,replaced);else line=line.substr(0,eq+3)+sub(line.substr(eq+3),replaced);}
  for(int round=0;round<5;++round){auto before=lines;toyc_global_cse::apply(lines);if(before==lines)break;}

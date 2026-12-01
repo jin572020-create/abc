@@ -17,6 +17,22 @@ static bool pure(const string&rhs){
  static const std::regex regex(R"(^(add|sub|mul|sdiv|srem|icmp|zext) )");
  return std::regex_search(rhs,regex);
 }
+// Small GVN equivalence class: canonicalize commutative integer operations.
+// Other operations preserve operand order; no algebraic reassociation is used.
+static string canonical(const string&rhs){
+ static const std::regex binary(R"(^(add|mul) i32 ([^,]+), (\S+)$)");
+ static const std::regex compare(R"(^icmp (eq|ne) i32 ([^,]+), (\S+)$)");
+ std::smatch m;
+ if(std::regex_match(rhs,m,binary)){
+  string a=m[2].str(),b=m[3].str();if(a>b)std::swap(a,b);
+  return m[1].str()+" i32 "+a+", "+b;
+ }
+ if(std::regex_match(rhs,m,compare)){
+  string a=m[2].str(),b=m[3].str();if(a>b)std::swap(a,b);
+  return "icmp "+m[1].str()+" i32 "+a+", "+b;
+ }
+ return rhs;
+}
 static void apply(vector<string>&lines){
  vector<B> blocks;std::unordered_map<string,int>id;
  int current=-1;
@@ -63,7 +79,7 @@ static void apply(vector<string>&lines){
    int j=blocks[k].lines[pos];string t=trim(lines[j]);auto eq=t.find(" = ");
    if(eq==string::npos)continue;
    string rhs=t.substr(eq+3);
-   if(pure(rhs))defs.push_back({static_cast<int>(k),static_cast<int>(pos),t.substr(0,eq),rhs});
+   if(pure(rhs))defs.push_back({static_cast<int>(k),static_cast<int>(pos),t.substr(0,eq),canonical(rhs)});
   }
  std::unordered_map<string,string>aliases;
  for(const auto&d:defs){

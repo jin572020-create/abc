@@ -49,6 +49,7 @@ static vector<Func> parse(const string&ir){
  }
  return out;
 }
+#include "rv64_regalloc.hpp"
 static string sym(const string&s){string r;for(char c:s)r+=std::isalnum((unsigned char)c)||c=='_'?c:'_';return r;}
 static int round16(int n){return (n+15)&~15;}
 static bool num(const string&v){return !v.empty()&&(std::isdigit((unsigned char)v[0])||v[0]=='-');}
@@ -257,6 +258,37 @@ struct Generator{
      put(i.lhs,dst);return;
     }
    }
+   // Signed 32-bit constant division with a fixed-point reciprocal.
+   // For d>0, let k=31+ceil(log2(d)), M=ceil(2^k/d).
+   // For 0<=u<=2^31: floor(u*M/2^k) == floor(u/d).
+   // |u*M| < 2^63, so the RV64 64-bit mul is exact (no mulh needed).
+   // Restore the quotient sign after converting the dividend to abs(i32).
+   if(opt && (op=="sdiv"||op=="srem") && num(c)){
+    int64_t d=i32(std::stoll(c));
+    if(d>=3 && (d&(d-1))!=0){
+     unsigned bits=0;while((1ULL<<bits)<static_cast<uint64_t>(d))++bits;
+     unsigned shift=31+bits;
+     uint64_t m=((1ULL<<shift)+static_cast<uint64_t>(d)-1)/static_cast<uint64_t>(d);
+     string r=getReg(a,"t0");
+     if(r!="t4")emit("mv t4, "+r);
+     lastSSA.clear(); // t4 now stores original dividend, not the cached SSA.
+     emit("sraiw t3, t4, 31");
+     emit("xor t0, t4, t3");
+     emit("sub t0, t0, t3");
+     emit("li t1, "+std::to_string(m));
+     emit("mul t0, t0, t1");
+     emit("srli t0, t0, "+std::to_string(shift));
+     emit("xor t0, t0, t3");
+     emit("sub t0, t0, t3");
+     if(op=="sdiv")emit("addiw "+dst+", t0, 0");
+     else{
+      emit("li t1, "+std::to_string(d));
+      emit("mulw t1, t0, t1");
+      emit("subw "+dst+", t4, t1");
+     }
+     put(i.lhs,dst);return;
+    }
+   }
    string ra=getReg(a,"t0"),rc=getReg(c,"t1");
    string mn=op=="add"?"addw":op=="sub"?"subw":op=="mul"?"mulw":op=="sdiv"?"divw":"remw";
    emit(mn+" "+dst+", "+ra+", "+rc);put(i.lhs,dst);return;
@@ -414,15 +446,15 @@ struct Generator{
      if(ssaDefs.count(it->str()))freq[it->str()]+=1;
     if(i.opcode=="phi")freq[i.lhs]+=24;
    }
-   vector<std::pair<string,int>> ranked(freq.begin(),freq.end());
-   std::sort(ranked.begin(),ranked.end(),[](auto&a,auto&b){if(a.second!=b.second)return a.second>b.second;return a.first<b.first;});
-   const char* names[]={"s1","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11"};
-   size_t assigned=0;
-   for(size_t i=0;i<ranked.size()&&assigned<11;++i){
-    if(allocas.count(ranked[i].first))continue;
-    promoted[ranked[i].first]=names[assigned];calleeRegs.push_back(names[assigned]);++assigned;
-    if(ssaDefs.count(ranked[i].first))promotedSSA.insert(ranked[i].first);
+   // CFG-aware SSA interference graph coloring with stack-slot fallback.
+   // A register may be reused when its values do not interfere, including
+   // across basic blocks. This replaces whole-function register monopolization.
+   promoted=regalloc::assign(f,freq,ssaDefs,allocas);
+   const char* colors[]={"s1","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11"};
+   for(const char*color:colors){
+    for(const auto&kv:promoted)if(kv.second==color){calleeRegs.push_back(color);break;}
    }
+   for(const auto&kv:promoted)if(ssaDefs.count(kv.first))promotedSSA.insert(kv.first);
    // Local SSA values may use caller-saved registers only if their entire
    // live range is inside a call-free block. Conservative unique homes.
    unordered_map<string,string> defBlock;
@@ -436,19 +468,39 @@ struct Generator{
      ++uses[v];if(d->second!=b.name)escapes.insert(v);
     }
    }
+   // Call-free, block-local linear scan. Values crossing CFG edges or
+   // participating in phi operands are explicitly excluded by escapes.
+   // At an instruction boundary, end < start prevents premature reuse of an
+   // operand whose last use is in the defining instruction.
    const char* pool[]={"a2","a3","a4","a5","a6","a7","t6"};
    for(auto&b:f.blocks){
     bool callFree=true;for(auto&i:b.ins)if(i.opcode=="call")callFree=false;
     if(!callFree)continue;
-    vector<std::pair<string,int>> cand;
-    for(auto&i:b.ins){
-     const string&v=i.lhs;
+    struct Range{string name;int start,end,frequency;};
+    vector<Range> ranges;
+    unordered_map<string,int> last;
+    for(size_t j=0;j<b.ins.size();++j){
+     const auto&i=b.ins[j];
+     string rhs=i.lhs.empty()?i.raw:i.raw.substr(i.raw.find(" = ")+3);
+     for(std::sregex_iterator it(rhs.begin(),rhs.end(),nameToken),stop;it!=stop;++it)
+      last[it->str()]=static_cast<int>(j);
+    }
+    for(size_t j=0;j<b.ins.size();++j){
+     const auto&i=b.ins[j];const string&v=i.lhs;
      if(v.empty()||i.opcode=="alloca"||i.opcode=="phi")continue;
      if(promoted.count(v)||escapes.count(v)||!uses.count(v))continue;
-     cand.push_back({v,uses[v]});
+     ranges.push_back({v,static_cast<int>(j),last.count(v)?last[v]:static_cast<int>(j),uses[v]});
     }
-    std::sort(cand.begin(),cand.end(),[](auto&a,auto&b){if(a.second!=b.second)return a.second>b.second;return a.first<b.first;});
-    for(size_t k=0;k<cand.size()&&k<7;++k)localReg[cand[k].first]=pool[k];
+    // Register reuse is legal for nonoverlapping intervals; a spill candidate
+    // simply remains in its existing stack slot. We never evict an active value.
+    struct Active{int end;int color;};
+    vector<Active> active;
+    for(const auto&r:ranges){
+     active.erase(std::remove_if(active.begin(),active.end(),[&](const Active&a){return a.end<r.start;}),active.end());
+     bool taken[7]={};for(const auto&a:active)taken[a.color]=true;
+     int color=-1;for(int k=0;k<7;++k)if(!taken[k]){color=k;break;}
+     if(color>=0){localReg[r.name]=pool[color];active.push_back({r.end,color});}
+    }
    }
   }
   int phiStage=used;used+=maxPhi*8;
@@ -519,9 +571,24 @@ struct Generator{
   emit("ret");out<<".size "<<fname<<", .-"<<fname<<"\n\n";
  }
 };
+inline string peephole(const string&asmText){
+ std::istringstream input(asmText);vector<string>lines;string line;
+ while(std::getline(input,line))lines.push_back(line);
+ vector<string>keep;keep.reserve(lines.size());
+ static const std::regex mv(R"(^\s*mv\s+([a-z][a-z0-9]*),\s*\1\s*$)");
+ static const std::regex noop(R"(^\s*addi\s+([a-z][a-z0-9]*),\s*\1,\s*0\s*$)");
+ static const std::regex jump(R"(^\s*j\s+([A-Za-z0-9_.$]+)\s*$)");
+ for(size_t i=0;i<lines.size();++i){
+  if(std::regex_match(lines[i],mv)||std::regex_match(lines[i],noop))continue;
+  std::smatch m;
+  if(std::regex_match(lines[i],m,jump) && i+1<lines.size() && trim(lines[i+1])==m[1].str()+":")continue;
+  keep.push_back(lines[i]);
+ }
+ std::ostringstream out;for(const auto&l:keep)out<<l<<"\n";return out.str();
+}
 inline string emitAssembly(const string&ir,bool opt){
  auto funcs=parse(ir);Generator g;g.opt=opt;
  for(const auto&f:funcs)g.run(f);
- return g.out.str();
+ return opt?peephole(g.out.str()):g.out.str();
 }
 }

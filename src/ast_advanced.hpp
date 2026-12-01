@@ -100,9 +100,21 @@ static void hoist(Node&n,const unordered_set<string>&pureFunctions,unordered_set
   for(auto&stmt:body->children){
    if(!stmt||(stmt->type!="Decl"&&stmt->type!="ConstDecl")||stmt->children.size()!=1)continue;
    Node expr=stmt->children[0];
-   if(!expr||expr->type!="Call"||!pureFunctions.count(expr->text))continue;
-   bool okay=true;
-   for(auto&arg:expr->children)if(!safeTotalExpr(arg)||containsAny(arg,mutated))okay=false;
+   if(!expr)continue;
+   bool eligibleCall=expr->type=="Call" && pureFunctions.count(expr->text);
+   // Only hoist integer arithmetic without division, calls or short-circuit
+   // operations. Wrapping i32 add/sub/mul are total for this ToyC pipeline.
+   auto arithmetic=[&](const auto&self,const Node&x)->bool{
+    if(!x)return false;
+    if(x->type=="Number"||x->type=="Variable")return true;
+    if(x->type=="Unary")return (x->text=="-"||x->text=="+") && x->children.size()==1 && self(self,x->children[0]);
+    if(x->type=="Binary")return (x->text=="+"||x->text=="-"||x->text=="*") && x->children.size()==2 && self(self,x->children[0]) && self(self,x->children[1]);
+    return false;
+   };
+   bool eligibleMath=expr->type=="Binary" && arithmetic(arithmetic,expr);
+   if(!eligibleCall && !eligibleMath)continue;
+   bool okay=!containsAny(expr,mutated);
+   if(eligibleCall)for(auto&arg:expr->children)if(!safeTotalExpr(arg))okay=false;
    if(!okay)continue;
    string name=unique(used,counter);
    inserted.push_back(makeNode("Decl",name,stmt->line,{expr}));
@@ -270,6 +282,8 @@ static void unswitch(Node&n){
  if(!n)return;
  for(auto&c:n->children)unswitch(c);
  if(n->type!="While"||n->children.size()!=2||n->children[1]->type!="Block")return;
+ // Avoid duplicating large loop bodies and increasing instruction-cache pressure.
+ if(nodes(n)>140)return;
  Node body=n->children[1];unordered_set<string>changed;writes(body,changed);
  Node invariant;
  for(auto&stmt:body->children){

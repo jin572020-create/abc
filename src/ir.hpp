@@ -12,8 +12,8 @@ class IREmitter {
     std::vector<BB> blocks;
     std::vector<std::string> allocas;
     std::vector<std::unordered_map<std::string,std::string>> scopes;
-    std::vector<std::unordered_map<std::string,std::string>> bound; // name -> SSA value
-    std::unordered_set<std::string> mutated;                        // names assigned anywhere
+    std::vector<std::unordered_map<std::string,std::string>> bound;
+    std::unordered_set<std::string> mutated;
     std::vector<std::pair<std::string,std::string>> loops; // continue,break
     size_t current=0;
     int tempCount=0, blockCount=0;
@@ -30,9 +30,14 @@ class IREmitter {
     void conditional(const std::string &pred,size_t a,size_t b){term("br i1 "+pred+", label "+target(a)+", label "+target(b));}
     void push(){scopes.emplace_back();bound.emplace_back();}
     void pop(){scopes.pop_back();bound.pop_back();}
-    bool boundValue(const std::string &s,std::string &out) const{
+    bool boundValue(const std::string&s,std::string&out)const{
         for(auto i=bound.rbegin();i!=bound.rend();++i){auto j=i->find(s);if(j!=i->end()){out=j->second;return true;}}
         return false;
+    }
+    void collectMutated(const Node&n){
+        if(!n)return;
+        if(n->type=="Assign")mutated.insert(n->text);
+        for(const auto&c:n->children)collectMutated(c);
     }
     std::string lookup(const std::string &s) const{
         for(auto i=scopes.rbegin();i!=scopes.rend();++i){auto j=i->find(s);if(j!=i->end())return j->second;}
@@ -43,13 +48,6 @@ class IREmitter {
         bound.back().erase(name);
         if(!scopes.back().emplace(name,p).second)throw std::runtime_error("IR: duplicate variable: "+name);
         return p;
-    }
-    // Names written by any assignment in the function. A never-assigned local
-    // can be represented by its initializer value alone.
-    void collectMutated(const Node &n){
-        if(!n)return;
-        if(n->type=="Assign")mutated.insert(n->text);
-        for(const auto &c:n->children)collectMutated(c);
     }
     std::string binary(const std::string &op,const std::string &lhs,const std::string &rhs){
         std::string name=tmp();
@@ -80,8 +78,7 @@ class IREmitter {
             return std::to_string(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(v))));
         }
         if(n->type=="Variable"){
-            std::string val;
-            if(boundValue(n->text,val))return val;
+            std::string val;if(boundValue(n->text,val))return val;
             std::string v=tmp();emit(v+" = load i32, ptr "+lookup(n->text)+", align 4");return v;
         }
         if(n->type=="Call"){
@@ -138,12 +135,8 @@ class IREmitter {
             push();for(const auto &c:n->children){if(terminated())break;stmt(c);}pop();return;
         }
         if(n->type=="Decl"||n->type=="ConstDecl"){
-            // A never-assigned local keeps its initializer as an SSA value, so no
-            // memory cell is needed and every use reads the value directly.
             if(!n->children.empty()&&!mutated.count(n->text)){
-                std::string v=eval(n->children.at(0));
-                bound.back()[n->text]=v;
-                return;
+                std::string v=eval(n->children.at(0));bound.back()[n->text]=v;return;
             }
             std::string ptr=declare(n->text);
             if(!n->children.empty()){auto v=eval(n->children.at(0));emit("store i32 "+v+", ptr "+ptr+", align 4");}
@@ -151,7 +144,7 @@ class IREmitter {
         }
         if(n->type=="Assign"){
             auto v=eval(n->children.at(0));emit("store i32 "+v+", ptr "+lookup(n->text)+", align 4");
-            for(auto &s:bound)s.erase(n->text);
+            for(auto &scope:bound)scope.erase(n->text);
             return;
         }
         if(n->type=="ExprStmt"){
