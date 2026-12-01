@@ -258,6 +258,42 @@ struct Generator{
      put(i.lhs,dst);return;
     }
    }
+   // Exact signed quotient for positive powers of two.  RV64 arithmetic
+   // shift alone rounds negative dividends toward -infinity; the bias
+   // (2^k-1) is needed for ToyC/LLVM truncation toward zero.
+   if(opt && op=="sdiv" && num(c)){
+    int32_t divisor=i32(std::stoll(c));
+    if(divisor>0 && (divisor&(divisor-1))==0){
+     unsigned k=0;while((1U<<k)!=static_cast<unsigned>(divisor))++k;
+     string r=getReg(a,"t0");
+     if(k==0){if(dst!=r)emit("mv "+dst+", "+r);}
+     else{
+      emit("sraiw t3, "+r+", 31");
+      emit("srli t3, t3, "+std::to_string(64-k));
+      emit("addw "+dst+", "+r+", t3");
+      emit("sraiw "+dst+", "+dst+", "+std::to_string(k));
+     }
+     put(i.lhs,dst);return;
+    }
+   }
+   // Exact signed quotient for positive powers of two.  RV64 arithmetic
+   // shift alone rounds negative dividends toward -infinity; the bias
+   // (2^k-1) is needed for ToyC/LLVM truncation toward zero.
+   if(opt && op=="sdiv" && num(c)){
+    int32_t divisor=i32(std::stoll(c));
+    if(divisor>0 && (divisor&(divisor-1))==0){
+     unsigned k=0;while((1U<<k)!=static_cast<unsigned>(divisor))++k;
+     string r=getReg(a,"t0");
+     if(k==0){if(dst!=r)emit("mv "+dst+", "+r);}
+     else{
+      emit("sraiw t3, "+r+", 31");
+      emit("srli t3, t3, "+std::to_string(64-k));
+      emit("addw "+dst+", "+r+", t3");
+      emit("sraiw "+dst+", "+dst+", "+std::to_string(k));
+     }
+     put(i.lhs,dst);return;
+    }
+   }
    // Signed 32-bit constant division with a fixed-point reciprocal.
    // For d>0, let k=31+ceil(log2(d)), M=ceil(2^k/d).
    // For 0<=u<=2^31: floor(u*M/2^k) == floor(u/d).

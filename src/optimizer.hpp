@@ -133,7 +133,16 @@ static string optimize(const string&ir){
  std::istringstream in(promoted);std::ostringstream out;string line,segment;bool inside=false;
  while(std::getline(in,line)){
   if(line.rfind("define ",0)==0)inside=true;
-  if(inside){segment+=line+"\n";if(line=="}"){out<<optimizeSegment(segment);segment.clear();inside=false;}}
+  if(inside){segment+=line+"\n";if(line=="}"){
+    // A first CSE/propagation round can expose new identical expressions
+    // (particularly after AST inlining). Repeat until the IR stabilizes.
+    for(int pass=0;pass<4;++pass){
+      string next=optimizeSegment(segment);
+      if(next==segment)break;
+      segment=std::move(next);
+    }
+    out<<segment;segment.clear();inside=false;
+   }}
   else out<<line<<"\n";
  }
  if(!segment.empty())out<<optimizeSegment(segment);

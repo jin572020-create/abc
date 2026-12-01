@@ -5,6 +5,9 @@
 #include <unordered_set>
 #include <vector>
 #include <string>
+#include <map>
+#include <cstdint>
+#include <climits>
 namespace toyc_advanced {
 using std::string;
 using std::vector;
@@ -299,6 +302,200 @@ static void unswitch(Node&n){
  branchResolve(no->children[1],invariant,false);
  n=makeNode("If","if",n->line,{clone(invariant),yes,no});
 }
+
+// -- Controlled statement-level inlining for a small, call-free function
+// containing if/else and return statements.  Unlike expression substitution,
+// this also handles control flow.  A one-shot loop provides a local exit target
+// for each return.  The callee has no mutable locals or loops, so parameter
+// renaming is sufficient to avoid captures and to preserve evaluation order.
+static bool branchOnly(const Node&n,int&returns){
+ if(!n)return false;
+ if(n->type=="Return"){
+  if(n->children.size()!=1 || hasCall(n->children[0]))return false;
+  ++returns;return true;
+ }
+ if(n->type=="Block"){
+  for(const auto&x:n->children)if(!branchOnly(x,returns))return false;
+  return true;
+ }
+ if(n->type=="If"){
+  if(n->children.size()<2 || hasCall(n->children[0]))return false;
+  for(size_t i=1;i<n->children.size();++i)if(!branchOnly(n->children[i],returns))return false;
+  return true;
+ }
+ return n->type=="Empty";
+}
+static bool branchCandidate(const Node&f,vector<string>&params){
+ if(!f||f->type!="Function"||f->children.empty()||f->children[0]->text=="void")return false;
+ auto body=f->children.back();
+ if(!body||body->type!="Block"||body->children.empty()||body->children.back()->type!="Return")return false;
+ if(nodes(body)>100)return false;
+ int count=0;if(!branchOnly(body,count)||count<2)return false;
+ params.clear();
+ for(size_t i=1;i+1<f->children.size();++i)params.push_back(f->children[i]->text);
+ return true;
+}
+static Node rewriteBranchReturns(const Node&n,const unordered_map<string,Node>&renamed,const string&result){
+ if(n->type=="Return"){
+  auto rhs=substitute(n->children.at(0),renamed);
+  return makeNode("Block","",n->line,{
+   makeNode("Assign",result,n->line,{rhs}),
+   makeNode("Break","break",n->line)
+  });
+ }
+ auto x=makeNode(n->type,n->text,n->line);
+ for(const auto&c:n->children)x->children.push_back(rewriteBranchReturns(c,renamed,result));
+ return x;
+}
+static void inlineBranchCalls(Node&root,unordered_set<string>&used,int&counter){
+ struct BC{Node f;vector<string>params;};
+ unordered_map<string,BC> eligible;
+ for(const auto&f:root->children){vector<string>p;if(branchCandidate(f,p))eligible[f->text]={f,p};}
+ if(eligible.empty())return;
+ for(const auto&f:root->children){
+  // Never recursively inline a function into itself.
+  if(eligible.count(f->text))continue;
+  auto walk=[&](auto&&self,Node&n)->void{
+   if(!n)return;
+   for(auto&child:n->children)self(self,child);
+   if(n->type!="Block")return;
+   for(auto&stmt:n->children){
+    if(!stmt||stmt->type!="Assign"||stmt->children.size()!=1)continue;
+    auto call=stmt->children[0];if(!call||call->type!="Call")continue;
+    auto it=eligible.find(call->text);
+    if(it==eligible.end()||it->second.params.size()!=call->children.size())continue;
+    if(nodes(n)>700)continue; // avoid pathological code expansion
+    const auto&callee=it->second;
+    unordered_map<string,Node>args;
+    vector<Node> prologue;
+    for(size_t i=0;i<call->children.size();++i){
+     string name=unique(used,counter);args[callee.params[i]]=makeNode("Variable",name,call->line);
+     prologue.push_back(makeNode("Decl",name,call->line,{clone(call->children[i])}));
+    }
+    string result=unique(used,counter);
+    prologue.push_back(makeNode("Decl",result,call->line,{makeNode("Number","0",call->line)}));
+    auto body=rewriteBranchReturns(callee.f->children.back(),args,result);
+    body->children.push_back(makeNode("Break","break",call->line));
+    prologue.push_back(makeNode("While","while",call->line,{makeNode("Number","1",call->line),body}));
+    prologue.push_back(makeNode("Assign",stmt->text,stmt->line,{makeNode("Variable",result,stmt->line)}));
+    stmt=makeNode("Block","",stmt->line,std::move(prologue));
+   }
+  };
+  walk(walk,f->children.back());
+ }
+}
+
+// -- Linear arithmetic canonicalization.  In a straight-line region, inline
+// immediately preceding single-use *pure* local temporaries into an assignment,
+// then combine coefficients modulo i32.  No div/rem/call/branch is duplicated.
+static bool linearCollect(const Node&n,int64_t scale,std::map<string,int64_t>&terms,int64_t&constant){
+ if(!n||scale>1000000||scale< -1000000)return false;
+ if(n->type=="Variable"){
+  terms[n->text]+=scale;return true;
+ }
+ if(n->type=="Number"){
+  try{int64_t v=std::stoll(n->text);if(v>1000000||v< -1000000)return false;
+   constant+=v*scale;return constant>=-10000000&&constant<=10000000;
+  }catch(...){return false;}
+ }
+ if(n->type=="Unary" && n->children.size()==1){
+  if(n->text=="+")return linearCollect(n->children[0],scale,terms,constant);
+  if(n->text=="-")return linearCollect(n->children[0],-scale,terms,constant);
+ }
+ if(n->type!="Binary"||n->children.size()!=2)return false;
+ if(n->text=="+"||n->text=="-"){
+  if(!linearCollect(n->children[0],scale,terms,constant))return false;
+  return linearCollect(n->children[1],n->text=="+"?scale:-scale,terms,constant);
+ }
+ if(n->text=="*"){
+  Node x=n->children[0],y=n->children[1];
+  if(x->type!="Number" && y->type=="Number")std::swap(x,y);
+  if(x->type!="Number")return false;
+  try{int64_t k=std::stoll(x->text);if(k<0||k>10000||scale*k>1000000||scale*k< -1000000)return false;
+   return linearCollect(y,scale*k,terms,constant);
+  }catch(...){return false;}
+ }
+ return false;
+}
+static Node linearRebuild(const Node&n){
+ std::map<string,int64_t> terms;int64_t constant=0;
+ if(!linearCollect(n,1,terms,constant)||terms.empty())return {};
+ for(auto&kv:terms)if(kv.second>1000000||kv.second< -1000000)return {};
+ Node result;
+ auto append=[&](Node term,bool negative){
+  if(!result){result=negative?makeNode("Unary","-",n->line,{term}):term;return;}
+  result=makeNode("Binary",negative?"-":"+",n->line,{result,term});
+ };
+ for(const auto&kv:terms){
+  int64_t k=kv.second;if(!k)continue;
+  auto term=makeNode("Variable",kv.first,n->line);
+  if(k!=1 && k!=-1)term=makeNode("Binary","*",n->line,{
+     term,makeNode("Number",std::to_string(k<0?-k:k),n->line)});
+  append(term,k<0);
+ }
+ if(constant){
+  append(makeNode("Number",std::to_string(constant<0?-constant:constant),n->line),constant<0);
+ }
+ return result;
+}
+static void simplifyLinear(Node&n){
+ if(!n)return;
+ for(auto&c:n->children)simplifyLinear(c);
+ if(n->type!="Binary" || (n->text!="+"&&n->text!="-"&&n->text!="*"))return;
+ Node replaced=linearRebuild(n);
+ if(replaced && nodes(replaced)+1<nodes(n))n=replaced;
+}
+static void combineLocalLinear(Node&n){
+ if(!n)return;
+ for(auto&c:n->children)combineLocalLinear(c);
+ if(n->type!="Block")return;
+ for(size_t j=0;j<n->children.size();++j){
+  auto stmt=n->children[j];
+  if(!stmt||stmt->type!="Assign"||stmt->children.size()!=1)continue;
+  size_t begin=j;
+  while(begin>0){
+   Node d=n->children[begin-1];
+   if(!d||d->type!="Decl"||d->children.size()!=1||!linearRebuild(d->children[0]))break;
+   if(nodes(d->children[0])>55)break;
+   --begin;
+  }
+  if(begin==j || j-begin>8)continue;
+  unordered_map<string,Node> repl;
+  bool okay=true;
+  for(size_t i=begin;i<j;++i){
+   const auto&d=n->children[i];
+   if(d->text==stmt->text||repl.count(d->text)){okay=false;break;}
+   for(const auto&kv:repl)if(containsAny(d->children[0],unordered_set<string>{kv.first})){okay=false;break;}
+   if(!okay)break;
+   repl[d->text]=d->children[0];
+  }
+  if(!okay)continue;
+  // Each eliminated local is used exactly once in this assignment and nowhere
+  // afterward.  This excludes observable uses in later conditions/loops.
+  for(const auto&kv:repl){
+   int count=0;
+   auto countRefs=[&](auto&&self,const Node&x)->void{
+    if(!x)return;if(x->type=="Variable"&&x->text==kv.first)++count;
+    for(const auto&c:x->children)self(self,c);
+   };
+   countRefs(countRefs,stmt->children[0]);
+   if(count!=1){okay=false;break;}
+   for(size_t k=j+1;k<n->children.size();++k){
+    if(containsAny(n->children[k],unordered_set<string>{kv.first})){okay=false;break;}
+   }
+   if(!okay)break;
+  }
+  if(!okay)continue;
+  auto expanded=substitute(stmt->children[0],repl);
+  if(nodes(expanded)>200)continue;
+  simplifyLinear(expanded);
+  if(nodes(expanded)>=nodes(stmt->children[0])+15)continue;
+  stmt->children[0]=expanded;
+  n->children.erase(n->children.begin()+static_cast<long>(begin),n->children.begin()+static_cast<long>(j));
+  j=begin;
+ }
+}
+
 static void optimize(Node&root){
  unordered_set<string>used;collectNames(root,used);int counter=0;
  // Hoist proven-total, side-effect-free call expressions out of inner loops.
@@ -306,6 +503,8 @@ static void optimize(Node&root){
  for(auto&f:root->children){Candidate c;if(candidateFor(f,c))pureFunctions.insert(f->text);}
  for(auto&f:root->children)hoist(f,pureFunctions,used,counter);
  inlineCalls(root);
+ inlineBranchCalls(root,used,counter);
+ for(auto&f:root->children)combineLocalLinear(f);
  for(auto&f:root->children)unswitch(f);
  for(auto&f:root->children)inductionStrength(f,used,counter);
  tailEliminate(root,used,counter);
